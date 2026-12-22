@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Adds (or with --uninstall removes) the commerce board hooks for every agent found on this machine:
 // Claude Code (~/.claude/settings.json), Codex (~/.codex/hooks.json), Antigravity (~/.gemini/config/hooks.json).
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -61,6 +61,62 @@ const mergeGrouped = (config, events) => {
   return next;
 };
 
+
+// Codex skips user hooks until they're trusted. Trust them the way its /hooks screen does:
+// ask `codex app-server` for each hook's key and current hash, then record that hash in config.toml.
+const trustCodexHooks = () =>
+  new Promise((done) => {
+    const fallback = "Codex: couldn't trust the hooks automatically; run /hooks in Codex once and trust the commerce-board hooks.";
+    if (!onPath("codex")) return done(fallback);
+    const server = spawn("codex", ["app-server"], { stdio: ["pipe", "pipe", "ignore"] });
+    const timer = setTimeout(() => finish(fallback), 30_000);
+    const waiting = new Map();
+    let buffer = "";
+    let next = 0;
+    const finish = (message) => {
+      clearTimeout(timer);
+      server.kill();
+      done(message);
+    };
+    server.on("error", () => finish(fallback));
+    server.stdout.on("data", (chunk) => {
+      buffer += chunk;
+      for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 1);
+        try {
+          const message = JSON.parse(line);
+          waiting.get(message.id)?.(message);
+          waiting.delete(message.id);
+        } catch {}
+      }
+    });
+    const call = (method, params) =>
+      new Promise((answer) => {
+        const id = ++next;
+        waiting.set(id, answer);
+        server.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+      });
+    (async () => {
+      await call("initialize", { clientInfo: { name: MARK, version: "1" } });
+      server.stdin.write(`${JSON.stringify({ method: "initialized" })}\n`);
+      const listed = await call("hooks/list", { cwds: [home] });
+      const pending = (listed.result?.data ?? [])
+        .flatMap((entry) => entry.hooks)
+        .filter((hook) => String(hook.command ?? "").includes(MARK))
+        .filter((hook) => hook.trustStatus === "untrusted" || hook.trustStatus === "modified");
+      if (pending.length === 0) return finish("Codex: hooks already trusted.");
+      const value = Object.fromEntries(
+        pending.map((hook) => [hook.key, { trusted_hash: hook.currentHash }]),
+      );
+      const wrote = await call("config/batchWrite", {
+        edits: [{ keyPath: "hooks.state", value, mergeStrategy: "upsert" }],
+        reloadUserConfig: true,
+      });
+      finish(wrote.error ? fallback : `Codex: trusted ${pending.length} hooks.`);
+    })().catch(() => finish(fallback));
+  });
+
 const agents = [
   {
     name: "Claude Code",
@@ -89,7 +145,7 @@ const agents = [
         SubagentStop: hook("end", "codex", 15),
         SessionEnd: hook("end", "codex", 15),
       }),
-    after: "In Codex, run /hooks once and trust the commerce-board hooks, or they won't run.",
+    after: () => trustCodexHooks(),
   },
   {
     name: "Antigravity",
@@ -128,7 +184,7 @@ for (const agent of agents) {
     writeJson(agent.file, agent.apply(readJson(agent.file)));
     touched++;
     console.log(`- ${agent.name}: hooks ${uninstall ? "removed from" : "added to"} ${agent.file}`);
-    if (!uninstall && agent.after) notes.push(agent.after);
+    if (!uninstall && !dryRun && agent.after) notes.push(await agent.after());
   } catch (error) {
     console.log(`- ${agent.name}: ${error.message}`);
   }

@@ -13,7 +13,7 @@ git clone https://github.com/csille00/commerce-board.git ~/.local/share/commerce
 node ~/.local/share/commerce-board/install.mjs
 ```
 
-- **Codex:** run `/hooks` once and trust the `commerce-board` hooks.
+- **Codex:** the installer also trusts the hooks (as `/hooks` would), through `codex app-server`. If it can't, it says so and you trust them in `/hooks` once.
 - **Update:** `git -C ~/.local/share/commerce-board pull` (the hooks point at the checkout).
 - **Remove:** `node ~/.local/share/commerce-board/install.mjs --uninstall`. `--dry-run` shows what would change.
 - **Pause for one shell:** `BOARD_PRESENCE=0`.
