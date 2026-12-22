@@ -9,7 +9,7 @@ what, agents get warned before they collide, and a stuck agent can ask the agent
 Needs Node 20+ and the tailnet. One command adds the hooks for whichever agents are on the machine:
 
 ```sh
-git clone <this repo> ~/.local/share/commerce-board
+git clone https://github.com/csille00/commerce-board.git ~/.local/share/commerce-board
 node ~/.local/share/commerce-board/install.mjs
 ```
 
