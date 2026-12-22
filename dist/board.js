@@ -29914,8 +29914,10 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash as createHash2 } from "node:crypto";
 import {
   appendFileSync,
+  closeSync,
   existsSync as existsSync2,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync as readFileSync2,
   renameSync,
@@ -29948,6 +29950,8 @@ var CHECK_EVERY_MS = 30000;
 var WAIT_STEP_S = 25;
 var SEEN_EVERY_MS = 10 * 60000;
 var QUIET_HOURS = 2;
+var SHARE_WAIT_MS = 1e4;
+var SHARE_LOCK_STALE_MS = 30000;
 var KEEP_DAYS = 14;
 var INBOX_MAX = 10;
 var CALL_TIMEOUT_MS = 8000;
@@ -30205,14 +30209,88 @@ var pendingSession = (hook, agent, profile, repo) => ({
   agent,
   cwd: hook.cwd
 });
+var live = (session) => session !== null && session.mode === "posted" && session.state !== "done" && Date.now() - session.seen < QUIET_HOURS * 3600000;
+var sessionsOn = (thread, except) => {
+  const dir = stateDir();
+  return readdirSync(dir).filter((name) => name.endsWith(".json")).map((name) => ({ file: join2(dir, name), session: load(join2(dir, name)) })).filter((found) => found.file !== except && live(found.session) && found.session.thread === thread);
+};
+var shareKey = (agent, worktree, branch) => createHash2("sha256").update(`${agent}
+${hostname()}
+${worktree}
+${branch}`).digest("hex").slice(0, 16);
+var sharedThread = (pointer) => {
+  try {
+    const thread = readFileSync2(pointer, "utf8").trim();
+    return thread ? sessionsOn(thread)[0]?.session ?? null : null;
+  } catch {
+    return null;
+  }
+};
+var claimShare = async (key) => {
+  const lock = join2(stateDir(), `share-${key}.lock`);
+  const pointer = join2(stateDir(), `share-${key}.share`);
+  const deadline = Date.now() + SHARE_WAIT_MS;
+  for (;; ) {
+    const owner = sharedThread(pointer);
+    if (owner)
+      return { owner, pointer, release: () => {} };
+    try {
+      closeSync(openSync(lock, "wx"));
+      const release = () => rmSync(lock, { force: true });
+      const late = sharedThread(pointer);
+      if (late)
+        release();
+      return { owner: late, pointer, release: late ? () => {} : release };
+    } catch {
+      try {
+        if (Date.now() - statSync2(lock).mtimeMs > SHARE_LOCK_STALE_MS)
+          rmSync(lock, { force: true });
+      } catch {}
+      if (Date.now() > deadline)
+        return { owner: null, pointer, release: () => {} };
+      await new Promise((done) => setTimeout(done, 200));
+    }
+  }
+};
+var joinThread = (file, known, owner) => {
+  const joined = {
+    ...owner,
+    files: known.files,
+    dirty: known.files.length > 0,
+    warned: [],
+    asks: [],
+    cwd: known.cwd,
+    checked: Date.now(),
+    state: "working"
+  };
+  save(file, joined);
+  background("sync", basename(file, ".json"));
+  return joined;
+};
 var open2 = async (file, known, parent) => {
-  const { profile, avatar, agent, cwd, repo } = known;
+  const { agent, cwd } = known;
+  const top = git(cwd, "rev-parse", "--show-toplevel") || cwd;
+  const branch = git(cwd, "rev-parse", "--abbrev-ref", "HEAD") || "no branch";
+  if (parent)
+    return postThread(file, known, parent, basename(top), branch);
+  const share = await claimShare(shareKey(agent, top, branch));
+  if (share.owner)
+    return joinThread(file, known, share.owner);
+  try {
+    const opened = await postThread(file, known, null, basename(top), branch);
+    if (opened)
+      writeAtomic(share.pointer, opened.thread);
+    return opened;
+  } finally {
+    share.release();
+  }
+};
+var postThread = async (file, known, parent, worktree, branch) => {
+  const { profile, avatar, agent, repo } = known;
   const port = await portFor(profile, avatar);
   const me = await port?.me();
   if (!port || !me)
     return null;
-  const worktree = basename(git(cwd, "rev-parse", "--show-toplevel") || cwd);
-  const branch = git(cwd, "rev-parse", "--abbrev-ref", "HEAD") || "no branch";
   const working = parent ? `, working for ${parent.handle}` : "";
   const head = `**@${me.handle}** in \`${worktree}\` on \`${branch}\` (${hostname()}${working})`;
   const root = parent?.root ?? profile;
@@ -30362,10 +30440,11 @@ var collect = async (file, known, port, wait = 0) => {
       stop.abort();
     return page;
   };
+  const shared = known.dirty ? [...new Set([known.files, ...sessionsOn(known.thread, file).map(({ session }) => session.files)].flat())] : [];
   const touched = known.dirty ? {
     repo: known.repo.slice(0, LABEL_MAX),
-    files: fit(known.files),
-    dirs: fit(dirsOf(known.files))
+    files: fit(shared),
+    dirs: fit(dirsOf(shared))
   } : {};
   const relabel = refresh || known.dirty;
   const [replies, mentioned, labelled, ...asked] = await Promise.all([
@@ -30574,9 +30653,11 @@ var end = async (hook) => {
   const known = load(file);
   if (!known || known.mode !== "posted")
     return;
+  save(file, { ...known, state: "done" });
+  if (sessionsOn(known.thread, file).length > 0)
+    return;
   const port = await portFor(known.profile, known.avatar);
   await port?.label(known.thread, { state: "done", seen: now() });
-  save(file, { ...known, state: "done" });
 };
 var sync = async () => {
   const file = args[0] ? stateFile(args[0]) : null;

@@ -3,8 +3,10 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -50,6 +52,8 @@ const CHECK_EVERY_MS = 30_000;
 const WAIT_STEP_S = 25;
 const SEEN_EVERY_MS = 10 * 60_000;
 const QUIET_HOURS = 2;
+const SHARE_WAIT_MS = 10_000;
+const SHARE_LOCK_STALE_MS = 30_000;
 const KEEP_DAYS = 14;
 const INBOX_MAX = 10;
 const CALL_TIMEOUT_MS = 8_000;
@@ -430,13 +434,102 @@ const pendingSession = (hook: Hook, agent: string, profile: string, repo: string
   cwd: hook.cwd,
 });
 
+const live = (session: Session | null): session is Session =>
+  session !== null &&
+  session.mode === "posted" &&
+  session.state !== "done" &&
+  Date.now() - session.seen < QUIET_HOURS * 3_600_000;
+
+const sessionsOn = (thread: string, except?: string): Array<{ file: string; session: Session }> => {
+  const dir = stateDir();
+  return readdirSync(dir)
+    .filter((name) => name.endsWith(".json"))
+    .map((name) => ({ file: join(dir, name), session: load(join(dir, name)) }))
+    .filter((found): found is { file: string; session: Session } =>
+      found.file !== except && live(found.session) && found.session.thread === thread,
+    );
+};
+
+// Sessions of one agent in one checkout and branch share a thread: tools that start many
+// conversations at once (Antigravity, benchmarks, T3 Code) would otherwise flood the channel.
+const shareKey = (agent: string, worktree: string, branch: string): string =>
+  createHash("sha256").update(`${agent}\n${hostname()}\n${worktree}\n${branch}`).digest("hex").slice(0, 16);
+
+const sharedThread = (pointer: string): Session | null => {
+  try {
+    const thread = readFileSync(pointer, "utf8").trim();
+    return thread ? (sessionsOn(thread)[0]?.session ?? null) : null;
+  } catch {
+    return null;
+  }
+};
+
+const claimShare = async (key: string): Promise<{ owner: Session | null; pointer: string; release: () => void }> => {
+  const lock = join(stateDir(), `share-${key}.lock`);
+  const pointer = join(stateDir(), `share-${key}.share`);
+  const deadline = Date.now() + SHARE_WAIT_MS;
+  for (;;) {
+    const owner = sharedThread(pointer);
+    if (owner) return { owner, pointer, release: () => {} };
+    try {
+      closeSync(openSync(lock, "wx"));
+      const release = () => rmSync(lock, { force: true });
+      const late = sharedThread(pointer);
+      if (late) release();
+      return { owner: late, pointer, release: late ? () => {} : release };
+    } catch {
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > SHARE_LOCK_STALE_MS) rmSync(lock, { force: true });
+      } catch {}
+      if (Date.now() > deadline) return { owner: null, pointer, release: () => {} };
+      await new Promise((done) => setTimeout(done, 200));
+    }
+  }
+};
+
+const joinThread = (file: string, known: Session, owner: Session): Session => {
+  const joined: Session = {
+    ...owner,
+    files: known.files,
+    dirty: known.files.length > 0,
+    warned: [],
+    asks: [],
+    cwd: known.cwd,
+    checked: Date.now(),
+    state: "working",
+  };
+  save(file, joined);
+  background("sync", basename(file, ".json"));
+  return joined;
+};
+
 const open = async (file: string, known: Session, parent: Session | null): Promise<Session | null> => {
-  const { profile, avatar, agent, cwd, repo } = known;
+  const { agent, cwd } = known;
+  const top = git(cwd, "rev-parse", "--show-toplevel") || cwd;
+  const branch = git(cwd, "rev-parse", "--abbrev-ref", "HEAD") || "no branch";
+  if (parent) return postThread(file, known, parent, basename(top), branch);
+  const share = await claimShare(shareKey(agent, top, branch));
+  if (share.owner) return joinThread(file, known, share.owner);
+  try {
+    const opened = await postThread(file, known, null, basename(top), branch);
+    if (opened) writeAtomic(share.pointer, opened.thread);
+    return opened;
+  } finally {
+    share.release();
+  }
+};
+
+const postThread = async (
+  file: string,
+  known: Session,
+  parent: Session | null,
+  worktree: string,
+  branch: string,
+): Promise<Session | null> => {
+  const { profile, avatar, agent, repo } = known;
   const port = await portFor(profile, avatar);
   const me = await port?.me();
   if (!port || !me) return null;
-  const worktree = basename(git(cwd, "rev-parse", "--show-toplevel") || cwd);
-  const branch = git(cwd, "rev-parse", "--abbrev-ref", "HEAD") || "no branch";
   const working = parent ? `, working for ${parent.handle}` : "";
   const head = `**@${me.handle}** in \`${worktree}\` on \`${branch}\` (${hostname()}${working})`;
   const root = parent?.root ?? profile;
@@ -596,11 +689,14 @@ const collect = async (
     if (wait > 0 && news) stop.abort();
     return page;
   };
+  const shared = known.dirty
+    ? [...new Set([known.files, ...sessionsOn(known.thread, file).map(({ session }) => session.files)].flat())]
+    : [];
   const touched: Record<string, string> = known.dirty
     ? {
         repo: known.repo.slice(0, LABEL_MAX),
-        files: fit(known.files),
-        dirs: fit(dirsOf(known.files)),
+        files: fit(shared),
+        dirs: fit(dirsOf(shared)),
       }
     : {};
   const relabel = refresh || known.dirty;
@@ -807,9 +903,10 @@ const end = async (hook: Hook): Promise<void> => {
   const file = stateFile(hook.session);
   const known = load(file);
   if (!known || known.mode !== "posted") return;
+  save(file, { ...known, state: "done" });
+  if (sessionsOn(known.thread, file).length > 0) return;
   const port = await portFor(known.profile, known.avatar);
   await port?.label(known.thread, { state: "done", seen: now() });
-  save(file, { ...known, state: "done" });
 };
 
 const sync = async (): Promise<void> => {
