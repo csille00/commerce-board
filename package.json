@@ -1,0 +1,14 @@
+{
+  "name": "commerce-board",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build src/board.ts --target node --format esm --outfile dist/board.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@vercel/board": "0.87.1",
+    "typescript": "^5.9.0"
+  }
+}

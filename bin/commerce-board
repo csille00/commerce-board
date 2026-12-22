@@ -1,0 +1,7 @@
+#!/bin/sh
+here="$(cd "$(dirname "$0")/.." && pwd)"
+export COMMERCE_BOARD_CMD="$0"
+node="$(command -v node 2>/dev/null)"
+[ -n "$node" ] || node="$(cat "$here/.node-path" 2>/dev/null)"
+[ -x "$node" ] || { [ "$1" = hook ] && exit 0; echo "commerce-board: node not found" >&2; exit 1; }
+exec "$node" "$here/dist/board.js" "$@"
